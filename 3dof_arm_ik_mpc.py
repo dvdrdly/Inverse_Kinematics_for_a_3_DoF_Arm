@@ -1,8 +1,7 @@
 """
 3-DOF planar arm: Inverse Kinematics as a receding-horizon (MPC) problem.
 
-Idea: instead of solving "find q such that FK(q) = target" in one shot,
-we steer the arm toward the target over a short horizon of N steps,
+Idea: To steer the arm toward the target over a short horizon of N steps,
 apply only the FIRST control move, then re-solve from the new state.
 
 Suggested library: CasADi (Opti stack + IPOPT)  ->  pip install casadi
@@ -10,23 +9,25 @@ Docs: https://web.casadi.org/docs/  (read the "Opti stack" section)
 """
 import numpy as np
 import matplotlib.pyplot as plt
+from matplotlib.animation import FuncAnimation
 import casadi as ca
 
 # ---------------------------------------------------------------- parameters
-L = np.array([300.0, 200.0, 100.0])   # link lengths
-N = 10                                 # TODO: horizon length (try 5..20)
-DT = 0.1                               # TODO: time step [s]
-Q_MIN = None                           # TODO: joint lower limits [rad]
-Q_MAX = None                           # TODO: joint upper limits [rad]
-DQ_MAX = None                          # TODO: joint velocity limit [rad/s]
-W_POS = None                           # TODO: weight on end-effector error
-W_U = None                             # TODO: weight on control effort
+L = np.array([300.0, 200.0, 100.0])    # link lengths
+N = 10                                 # horizon length (try 5..20)
+DT = 0.05                              # time step [s]
+Q_MIN = 0                              # joint lower limits [rad]
+Q_MAX = ca.pi                          # joint upper limits [rad]
+DQ_MAX = 1.0                           # joint velocity limit [rad/s]
+W_POS = 2.0                            # weight on end-effector error
+W_U = 0.5                              # weight on control effort
+DU_MAX = 0.1                           # Maximum velocity change per step
 
 
 # ---------------------------------------------------------------- kinematics
 def forward_kinematics(q):
-    """Return end-effector (x, y). Must work with numpy AND casadi symbols.
-    TODO: sum of link vectors, using cumulative joint angles."""
+    """Return end-effector (x, y). Must work with numpy AND casadi symbols."""
+    
     theta1=q[0]
     theta2=q[0]+q[1]
     theta3=q[0]+q[1]+q[2]
@@ -45,39 +46,124 @@ def forward_kinematics(q):
 
 
 def joint_positions(q):
-    """Return 4 points (base, joint 2, joint 3, tip) for plotting.
-    TODO: same idea as FK, but keep every partial sum."""
-    raise NotImplementedError
+    """Return 4 points (base, joint 2, joint 3, tip) for plotting."""
+    if not isinstance(q, (np.ndarray, list, tuple)):
+        raise NotImplementedError (f"Unsupported input type for plotting: {type(q)}")
+
+    theta1=q[0]
+    theta2=q[0]+q[1]
+    theta3=q[0]+q[1]+q[2]
+
+    #define coordinates
+    base = np.array([0.0, 0.0])
+    joint2 = base + np.array([L[0] * np.cos(theta1), L[0] * np.sin(theta1)])
+    joint3 = joint2 + np.array([L[1] * np.cos(theta2), L[1] * np.sin(theta2)])
+    tip = joint3 + np.array([L[2] * np.cos(theta3), L[2] * np.sin(theta3)])
+
+    return base, joint2, joint3, tip
 
 
 # ---------------------------------------------------------------- MPC problem
 def build_mpc():
     """Build the optimisation problem ONCE (parameters change, structure not).
-
-    TODO:
-      1. opti = ca.Opti()
-      2. decision variables: Q (3 x N+1) states, U (3 x N) joint velocities
-      3. parameters: q_init (3), target (2)   -> opti.parameter(...)
-      4. dynamics constraint:  Q[:, k+1] == Q[:, k] + DT * U[:, k]
-      5. initial constraint:   Q[:, 0] == q_init
-      6. bounds: joint limits on Q, velocity limits on U
-      7. cost: sum of W_POS * ||FK(Q[:, k]) - target||^2 + W_U * ||U[:, k]||^2
-               (decide: stage cost only, or add a heavier terminal cost?)
-      8. opti.solver('ipopt', {...options to silence output...})
-    Return opti and the handles you need to set parameters / read results.
     """
-    raise NotImplementedError
+    if N <= 0 or DT <= 0:
+        raise NotImplementedError("Only positive horizon lengths and time steps are supported.")
+    
+    opti = ca.Opti()
 
+    #Define variables and parameters for the MPC predictor
+    Q= opti.variable(3,N+1)
+    U= opti.variable(3,N)
+    q_init=opti.parameter(3)
+    target=opti.parameter(2)
+
+    #Optimization problem
+    cost=0
+    opti.subject_to(Q[:,0]==q_init) #initial state constraint
+
+    for k in range(N):
+        pos_error= forward_kinematics(Q[:,k])-target
+        u_k = U[:,k]
+
+        cost+= W_POS*ca.sumsqr(pos_error)+W_U *ca.sumsqr(u_k)
+
+        #Dynamic constraint - Forward Euler dynamics
+        opti.subject_to(Q[:,k+1]==Q[:,k] + DT* U[:,k])
+
+        # Acceleration limit constraint
+        if k < N - 1:
+            opti.subject_to(opti.bounded(-DU_MAX, U[:, k + 1] - U[:, k], DU_MAX))
+
+    #Adding the last step as a final mismatch in the position
+    terminal_error= forward_kinematics(Q[:,N]) - target
+    cost+=W_POS*ca.sumsqr(terminal_error)
+
+    #Run minimizer function
+    opti.minimize(cost)
+
+    # Joint and velocity bounds (reshaped to (3, 1) to broadcast safely across columns)
+    q_min = ca.reshape(Q_MIN, 3, 1)
+    q_max = ca.reshape(Q_MAX, 3, 1)
+    dq_max = ca.reshape(DQ_MAX, 3, 1)
+    
+    #Joint constraints
+    opti.subject_to(Q>=q_min)
+    opti.subject_to(Q<=q_max)
+    opti.subject_to(U<=dq_max)
+    opti.subject_to(U>=-dq_max)
+
+    opti.subject_to(opti.bounded(q_min, Q, q_max))
+    opti.subject_to(opti.bounded(-dq_max, U, dq_max))
+
+    opti.solver("ipopt", {"print_time": False}, {"print_level":0, "sb": "yes"})
+
+    return {
+        "opti": opti,
+        "Q": Q,
+        "U": U,
+        "q_init": q_init,
+        "target": target,
+    }
 
 def mpc_step(problem, q_now, target):
-    """Set parameters, (optionally warm-start), solve, return first control.
-    TODO: opti.set_value(...), opti.solve(), return sol.value(U)[:, 0].
-    Hint: warm-starting with the previous solution speeds things up."""
-    raise NotImplementedError
+    """Set parameters, (optionally warm-start), solve, return first control."""
+    if not isinstance(problem, dict) or "opti" not in problem:
+        raise NotImplementedError("Only dict-based problem handles from build_mpc() are supported.")
+    
+    opti=problem["opti"]
+    Q=problem["Q"]
+    U=problem["U"]
 
+    #Update runtime parameter values
+    opti.set_value(problem["q_init"],q_now)
+    opti.set_value(problem["target"],target)
+
+    #Differ the solution that needs to be made on the first step and on the rest (warm start or cold start initial value)
+    if "Q_prev" in problem:
+        opti.set_initial(Q, problem["Q_prev"])
+        opti.set_initial(U, problem["U_prev"])
+    else:
+        opti.set_initial(Q, np.title(np.reshape(q_now, (3,1),(1,N+1))))
+        opti.set_initla(U,0.0)
+
+    #Run optimization solver
+    try:
+        sol=opti.solve()
+    except RuntimeError as err:
+        raise NotImplementedError ("Infeasible fallback / slack relaxation is not implemented yet.") from err
+
+    # Cache shifted trajectories for the next MPC step's warm-start
+    Q_sol = sol.value(Q)
+    U_sol = sol.value(U)
+    problem["Q_prev"] = np.hstack([Q_sol[:, 1:], Q_sol[:, -1:]])
+    problem["U_prev"] = np.hstack([U_sol[:, 1:], np.zeros((3, 1))])
+
+    #return only the first control action
+    return U_sol[:,0]
 
 # ---------------------------------------------------------------- closed loop
-def run(q0, target, max_steps=100, tol=1.0):
+def run(q0, target, max_steps=500, tol=1.0e-2):
     """Receding-horizon loop.
     TODO:
       - repeat: u = mpc_step(...); q = q + DT * u  (the 'real' plant)
@@ -85,18 +171,108 @@ def run(q0, target, max_steps=100, tol=1.0):
       - stop when ||FK(q) - target|| < tol
     Return the history of q (and maybe of the error).
     """
+
     raise NotImplementedError
 
 
 # ---------------------------------------------------------------- plotting
 def plot(history, target):
-    """TODO: draw the final arm pose, the target, and the tip trajectory.
-    Optional: animate with matplotlib.animation.FuncAnimation."""
-    raise NotImplementedError
+    """Draw the final arm pose, the target, and the tip trajectory."""
+    #Check the shape of the array
+    history = np.asarray(history)
+    if history.ndim != 2 or history.shape[1] != 3:
+        raise NotImplementedError(f"Expected history of shape (T, 3), got {history.shape}")
 
+    #Compute tip trajectory across all time steps
+    tip_traj=np.array([joint_positions(q)[-1] for q in history])
+
+    #Compute all 4 link points for the final pose
+    final_pts= np.array(joint_positions(history[-1]))
+
+    fig, ax = plt.subplots(figsize=(6,6))
+
+    #Plot workspace out reach circle for reference
+    max_reach = np.sum(L)
+    reach_circle = plt.Circle((0,0), max_reach, color="red", fill= False, linestyle=".", alpha=0.5)
+    ax.add_patch(reach_circle)
+
+    #Plot tip trajectory and start marker
+    ax.plot(tip_traj[:, 0], tip_traj[:, 1], "--", color="tab:blue", linewidth=1.5, label="Tip trajectory")
+    ax.plot(tip_traj[0, 0], tip_traj[0, 1], "o", color="tab:blue", markersize=5, label="Start tip")
+
+
+    # Plot final arm pose (links + joints)
+    ax.plot(final_pts[:, 0], final_pts[:, 1], "-o", color="black", linewidth=3, markersize=7,
+            markerfacecolor="white", label="Final arm pose")
+    ax.plot(0, 0, "s", color="black", markersize=9, label="Base")
+
+    # Plot target
+    ax.plot(target[0], target[1], "*", color="tab:red", markersize=14, label="Target")
+
+    #Plot settings
+    ax.set_aspect("equal", adjustable="box")
+    ax.set_xlim(-max_reach * 1.1, max_reach * 1.1)
+    ax.set_ylim(-max_reach * 1.1, max_reach * 1.1)
+    ax.set_xlabel("x [mm]")
+    ax.set_ylabel("y [mm]")
+    ax.set_title("3-Link Planar Arm Trajectory")
+    ax.grid(True, linestyle="--", alpha=0.4)
+    ax.legend(loc="upper right")
+    plt.tight_layout()
+    plt.show()
+
+def plot_animated(history, target, dt=DT):
+    """Animate the arm moving along history toward target."""
+
+    #Check the shape of the array
+    history = np.asarray(history)
+    if history.ndim != 2 or history.shape[1] != 3:
+        raise NotImplementedError(f"Expected history of shape (T, 3), got {history.shape}")
+
+    # Precompute all 4 link points for every step and extract tip trajectory
+    all_poses = [np.array(joint_positions(q)) for q in history]
+    tip_traj = np.array([pts[-1] for pts in all_poses])
+    max_reach = np.sum(L)
+
+    fig, ax = plt.subplots(figsize=(6, 6))
+
+    # Plot workspace outer reach circle for reference
+    ax.add_patch(plt.Circle((0, 0), max_reach, color="red", fill=False, linestyle=".", alpha=0.5))
+
+    # Plot target and start marker
+    ax.plot(target[0], target[1], "*", color="tab:purple", markersize=14, label="Target")
+    ax.plot(tip_traj[0, 0], tip_traj[0, 1], "o", color="tab:blue", markersize=5, label="Start tip")
+
+    # Initialize empty line artists for trajectory and arm links
+    traj_line, = ax.plot([], [], "--", color="tab:blue", linewidth=1.5, label="Tip trajectory")
+    arm_line, = ax.plot([], [], "-o", color="black", linewidth=3, markersize=7,
+                        markerfacecolor="white", label="Arm")
+    ax.plot(0, 0, "s", color="black", markersize=9, label="Base")
+
+    ax.set_aspect("equal", adjustable="box")
+    ax.set_xlim(-max_reach * 1.1, max_reach * 1.1)
+    ax.set_ylim(-max_reach * 1.1, max_reach * 1.1)
+    ax.set_xlabel("x [mm]")
+    ax.set_ylabel("y [mm]")
+    ax.grid(True, linestyle="--", alpha=0.4)
+    ax.legend(loc="upper right")
+
+    # Update arm pose and trajectory path on each animation frame
+    def update(frame):
+        pts = all_poses[frame]
+        arm_line.set_data(pts[:, 0], pts[:, 1])
+        traj_line.set_data(tip_traj[:frame + 1, 0], tip_traj[:frame + 1, 1])
+        ax.set_title(f"Step {frame}/{len(history) - 1} (t = {frame * dt:.1f}s)")
+        return arm_line, traj_line
+
+    # Create and display the animation (return reference to prevent garbage collection)
+    anim = FuncAnimation(fig, update, frames=len(history), interval=dt * 1000, blit=True, repeat=False)
+    plt.tight_layout()
+    plt.show()
+    return anim
 
 if __name__ == "__main__":
-    q_start = np.array([0.3, 0.3, 0.0])
+    q_start = np.array([0.0, 0.0, 0.0])
     target = np.array([300.0, 300.0])
     # TODO: problem = build_mpc(); history = run(q_start, target); plot(...)
     # TODO: print final joint angles in degrees and the FK error
