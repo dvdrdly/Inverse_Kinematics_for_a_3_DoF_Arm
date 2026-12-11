@@ -1,12 +1,3 @@
-"""
-3-DOF planar arm: Inverse Kinematics as a receding-horizon (MPC) problem.
-
-Idea: To steer the arm toward the target over a short horizon of N steps,
-apply only the FIRST control move, then re-solve from the new state.
-
-Suggested library: CasADi (Opti stack + IPOPT)  ->  pip install casadi
-Docs: https://web.casadi.org/docs/  (read the "Opti stack" section)
-"""
 import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.animation import FuncAnimation
@@ -37,7 +28,7 @@ def forward_kinematics(q):
         y=L[0]*ca.sin(theta1)+L[1]*ca.sin(theta2)+L[2]*ca.sin(theta3)
         return ca.vertcat(x,y)
 
-    if isinstance(q(np.ndarray, list, tuple)):
+    if isinstance(q,(np.ndarray, list, tuple)):
         x=L[0]*ca.cos(theta1)+L[1]*ca.cos(theta2)+L[2]*ca.cos(theta3)
         y=L[0]*ca.sin(theta1)+L[1]*ca.sin(theta2)+L[2]*ca.sin(theta3)
         return np.array([x, y], dtype=float)
@@ -144,8 +135,8 @@ def mpc_step(problem, q_now, target):
         opti.set_initial(Q, problem["Q_prev"])
         opti.set_initial(U, problem["U_prev"])
     else:
-        opti.set_initial(Q, np.title(np.reshape(q_now, (3,1),(1,N+1))))
-        opti.set_initla(U,0.0)
+        opti.set_initial(Q, np.title(np.reshape(q_now, (3,1)),(1,N+1)))
+        opti.set_initial(U,0.0)
 
     #Run optimization solver
     try:
@@ -164,15 +155,24 @@ def mpc_step(problem, q_now, target):
 
 # ---------------------------------------------------------------- closed loop
 def run(q0, target, max_steps=500, tol=1.0e-2):
-    """Receding-horizon loop.
-    TODO:
-      - repeat: u = mpc_step(...); q = q + DT * u  (the 'real' plant)
-      - store q history
-      - stop when ||FK(q) - target|| < tol
-    Return the history of q (and maybe of the error).
-    """
+    """Receding-horizon loop."""
 
-    raise NotImplementedError
+    problem=build_mpc()
+    q=np.array(q0, dtype=float)
+    history=[q.copy()]
+    errors = [np.linalg.norm(forward_kinematics(q)-target)]
+
+    for _ in range(max_steps):
+        if errors[-1]>tol:
+            break
+        u = mpc_step(problem, q, target)
+        q = q +DT*u
+        history.append(q.copy())
+        errors.append(np.linalg.norm(forward_kinematics(q)-target))
+
+    return np.array(history), np.array(errors)
+
+    
 
 
 # ---------------------------------------------------------------- plotting
@@ -193,7 +193,7 @@ def plot(history, target):
 
     #Plot workspace out reach circle for reference
     max_reach = np.sum(L)
-    reach_circle = plt.Circle((0,0), max_reach, color="red", fill= False, linestyle=".", alpha=0.5)
+    reach_circle = plt.Circle((0,0), max_reach, color="red", fill= False, linestyle=":", alpha=0.5)
     ax.add_patch(reach_circle)
 
     #Plot tip trajectory and start marker
@@ -237,7 +237,7 @@ def plot_animated(history, target, dt=DT):
     fig, ax = plt.subplots(figsize=(6, 6))
 
     # Plot workspace outer reach circle for reference
-    ax.add_patch(plt.Circle((0, 0), max_reach, color="red", fill=False, linestyle=".", alpha=0.5))
+    ax.add_patch(plt.Circle((0, 0), max_reach, color="red", fill=False, linestyle=":", alpha=0.5))
 
     # Plot target and start marker
     ax.plot(target[0], target[1], "*", color="tab:purple", markersize=14, label="Target")
@@ -274,5 +274,6 @@ def plot_animated(history, target, dt=DT):
 if __name__ == "__main__":
     q_start = np.array([0.0, 0.0, 0.0])
     target = np.array([300.0, 300.0])
-    # TODO: problem = build_mpc(); history = run(q_start, target); plot(...)
-    # TODO: print final joint angles in degrees and the FK error
+    history, errors = run(q_start, target)
+    print(f"All endpoints: ",np.degrees(history[-1]))
+    plot_animated(history,target)
