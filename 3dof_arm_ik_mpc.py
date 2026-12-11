@@ -214,7 +214,7 @@ def plot(history, target):
     plt.tight_layout()
     plt.show()
 
-def plot_animated(history, target, dt=DT):
+def plot_animated(history, target, dt=DT, show=True):
     """Animate the arm moving along history toward target."""
 
     #Check the shape of the array
@@ -227,8 +227,9 @@ def plot_animated(history, target, dt=DT):
     tip_traj = np.array([pts[-1] for pts in all_poses])
     max_reach = np.sum(L)
 
-    fig, ax = plt.subplots(figsize=(6, 6))
+    fig, ax = plt.subplots(figsize=(6, 4.3))
     fig.canvas.manager.set_window_title("3-Link Arm MPC Animation")
+    set_window_position(fig, x=100, y=30)
 
     # Plot workspace outer reach circle for reference
     ax.add_patch(plt.Circle((0, 0), max_reach, color="red", fill=False, linestyle=":", alpha=0.5))
@@ -249,23 +250,29 @@ def plot_animated(history, target, dt=DT):
     ax.set_xlabel("x [mm]")
     ax.set_ylabel("y [mm]")
     ax.grid(True, linestyle="--", alpha=0.4)
-    ax.legend(loc="upper right")
+    ax.legend(loc="lower left")
+
+    #Update the title in the simulation
+    info_text = ax.text(0.02, 0.97, "", transform=ax.transAxes, va="top", fontsize=10,
+                    bbox=dict(boxstyle="round", fc="white", alpha=0.85))
 
     # Update arm pose and trajectory path on each animation frame
     def update(frame):
         pts = all_poses[frame]
         arm_line.set_data(pts[:, 0], pts[:, 1])
         traj_line.set_data(tip_traj[:frame + 1, 0], tip_traj[:frame + 1, 1])
-        ax.set_title(f"Step {frame}/{len(history) - 1} (t = {frame * dt:.1f}s)")
-        return arm_line, traj_line
+        info_text.set_text(f"Step {frame}/{len(history) - 1}  |  t = {frame * dt:.2f} s")
+        return arm_line, traj_line, info_text
 
     # Create and display the animation (return reference to prevent garbage collection)
     anim = FuncAnimation(fig, update, frames=len(history), interval=dt * 1000, blit=True, repeat=False)
     plt.tight_layout()
-    plt.show()
+
+    if show:
+        plt.show()
     return anim
 
-def plot_trajectories(history, controls):
+def plot_trajectories(history, controls, show=True):
     """Plot joint angles (q1, q2, q3) and control inputs (u1, u2, u3) over steps."""
     history = np.asarray(history)
     controls = np.asarray(controls)
@@ -273,8 +280,9 @@ def plot_trajectories(history, controls):
     q_steps = np.arange(len(history))
     u_steps = np.arange(len(controls))
 
-    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8, 6), sharex=True)
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(6, 4.3), sharex=True)
     fig.canvas.manager.set_window_title("Joint Angles & Control Inputs")
+    set_window_position(fig, x=100, y=550)
 
     # Top subplot: joint angles q1, q2, q3
     colors = ["tab:blue", "tab:orange", "tab:green"]
@@ -285,7 +293,7 @@ def plot_trajectories(history, controls):
     ax1.set_ylabel("Joint Angle [rad]")
     ax1.set_title("Joint Angles and Control Inputs Over MPC Steps")
     ax1.grid(True, linestyle="--", alpha=0.4)
-    ax1.legend(loc="upper right", ncol=4)
+    ax1.legend(loc="lower right", ncol=4)
 
     # Bottom subplot: control inputs u1, u2, u3
     if len(controls) > 0:
@@ -296,15 +304,26 @@ def plot_trajectories(history, controls):
     ax2.set_xlabel("Step")
     ax2.set_ylabel("Joint Velocity u [rad/s]")
     ax2.grid(True, linestyle="--", alpha=0.4)
-    ax2.legend(loc="upper right", ncol=4)
+    ax2.legend(loc="lower right", ncol=4)
 
     plt.tight_layout()
-    plt.show()
+    if show:
+        plt.show()
+
+def set_window_position (fig, x, y):
+    mgr = fig.canvas.manager
+    if mgr is None:
+        return
+    if hasattr(mgr.window, "move"):
+        mgr.window.move(x,y)
+    elif hasattr(mgr.window, "wm_geometry"):
+        mgr.window.wm_geometry(f"+{x}+{y}")
 
 if __name__ == "__main__":
     q_start = np.array([0.0, 0.0, 0.0])
     target = np.array([300.0, 300.0])
     history, controls, errors = run(q_start, target)
     print(f"All endpoints: ",np.degrees(history[-1]))
-    plot_animated(history,target)
-    plot_trajectories(history, controls)
+    anim = plot_animated(history, target, show=False)
+    plot_trajectories(history, controls, show=False)
+    plt.show()
