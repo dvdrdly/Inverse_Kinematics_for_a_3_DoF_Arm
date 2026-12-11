@@ -55,6 +55,7 @@ def joint_positions(q):
 
 
 # ---------------------------------------------------------------- MPC problem
+
 def build_mpc():
     """Build the optimisation problem ONCE (parameters change, structure not).
     """
@@ -92,20 +93,10 @@ def build_mpc():
 
     #Run minimizer function
     opti.minimize(cost)
-
-    # Joint and velocity bounds (reshaped to (3, 1) to broadcast safely across columns)
-    q_min = ca.reshape(Q_MIN, 3, 1)
-    q_max = ca.reshape(Q_MAX, 3, 1)
-    dq_max = ca.reshape(DQ_MAX, 3, 1)
     
     #Joint constraints
-    opti.subject_to(Q>=q_min)
-    opti.subject_to(Q<=q_max)
-    opti.subject_to(U<=dq_max)
-    opti.subject_to(U>=-dq_max)
-
-    opti.subject_to(opti.bounded(q_min, Q, q_max))
-    opti.subject_to(opti.bounded(-dq_max, U, dq_max))
+    opti.subject_to(opti.bounded(Q_MIN, Q, Q_MAX))
+    opti.subject_to(opti.bounded(-DQ_MAX, U, DQ_MAX))
 
     opti.solver("ipopt", {"print_time": False}, {"print_level":0, "sb": "yes"})
 
@@ -135,7 +126,7 @@ def mpc_step(problem, q_now, target):
         opti.set_initial(Q, problem["Q_prev"])
         opti.set_initial(U, problem["U_prev"])
     else:
-        opti.set_initial(Q, np.title(np.reshape(q_now, (3,1)),(1,N+1)))
+        opti.set_initial(Q, np.tile(np.reshape(q_now, (3,1)),(1,N+1)))
         opti.set_initial(U,0.0)
 
     #Run optimization solver
@@ -154,28 +145,29 @@ def mpc_step(problem, q_now, target):
     return U_sol[:,0]
 
 # ---------------------------------------------------------------- closed loop
+
 def run(q0, target, max_steps=500, tol=1.0e-2):
     """Receding-horizon loop."""
 
     problem=build_mpc()
     q=np.array(q0, dtype=float)
     history=[q.copy()]
+    controls=[]
     errors = [np.linalg.norm(forward_kinematics(q)-target)]
 
     for _ in range(max_steps):
-        if errors[-1]>tol:
+        if errors[-1]<tol:
             break
         u = mpc_step(problem, q, target)
         q = q +DT*u
         history.append(q.copy())
+        controls.append(u.copy())
         errors.append(np.linalg.norm(forward_kinematics(q)-target))
 
-    return np.array(history), np.array(errors)
-
-    
-
+    return np.array(history),np.array(controls), np.array(errors)
 
 # ---------------------------------------------------------------- plotting
+
 def plot(history, target):
     """Draw the final arm pose, the target, and the tip trajectory."""
     #Check the shape of the array
@@ -190,6 +182,7 @@ def plot(history, target):
     final_pts= np.array(joint_positions(history[-1]))
 
     fig, ax = plt.subplots(figsize=(6,6))
+    fig.canvas.manager.set_window_title("Arm Final Trajectory")
 
     #Plot workspace out reach circle for reference
     max_reach = np.sum(L)
@@ -235,6 +228,7 @@ def plot_animated(history, target, dt=DT):
     max_reach = np.sum(L)
 
     fig, ax = plt.subplots(figsize=(6, 6))
+    fig.canvas.manager.set_window_title("3-Link Arm MPC Animation")
 
     # Plot workspace outer reach circle for reference
     ax.add_patch(plt.Circle((0, 0), max_reach, color="red", fill=False, linestyle=":", alpha=0.5))
@@ -271,9 +265,46 @@ def plot_animated(history, target, dt=DT):
     plt.show()
     return anim
 
+def plot_trajectories(history, controls):
+    """Plot joint angles (q1, q2, q3) and control inputs (u1, u2, u3) over steps."""
+    history = np.asarray(history)
+    controls = np.asarray(controls)
+
+    q_steps = np.arange(len(history))
+    u_steps = np.arange(len(controls))
+
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8, 6), sharex=True)
+    fig.canvas.manager.set_window_title("Joint Angles & Control Inputs")
+
+    # Top subplot: joint angles q1, q2, q3
+    colors = ["tab:blue", "tab:orange", "tab:green"]
+    for i in range(3):
+        ax1.plot(q_steps, history[:, i], color=colors[i], linewidth=2, label=f"$q_{i + 1}$")
+    ax1.axhline(float(Q_MIN), color="red", linestyle=":", alpha=0.6, label="Joint limits")
+    ax1.axhline(float(Q_MAX), color="red", linestyle=":", alpha=0.6)
+    ax1.set_ylabel("Joint Angle [rad]")
+    ax1.set_title("Joint Angles and Control Inputs Over MPC Steps")
+    ax1.grid(True, linestyle="--", alpha=0.4)
+    ax1.legend(loc="upper right", ncol=4)
+
+    # Bottom subplot: control inputs u1, u2, u3
+    if len(controls) > 0:
+        for i in range(3):
+            ax2.step(u_steps, controls[:, i], where="post", color=colors[i], linewidth=2, label=f"$u_{i + 1}$")
+    ax2.axhline(-DQ_MAX, color="red", linestyle=":", alpha=0.6, label="Velocity limits")
+    ax2.axhline(DQ_MAX, color="red", linestyle=":", alpha=0.6)
+    ax2.set_xlabel("Step")
+    ax2.set_ylabel("Joint Velocity u [rad/s]")
+    ax2.grid(True, linestyle="--", alpha=0.4)
+    ax2.legend(loc="upper right", ncol=4)
+
+    plt.tight_layout()
+    plt.show()
+
 if __name__ == "__main__":
     q_start = np.array([0.0, 0.0, 0.0])
     target = np.array([300.0, 300.0])
-    history, errors = run(q_start, target)
+    history, controls, errors = run(q_start, target)
     print(f"All endpoints: ",np.degrees(history[-1]))
     plot_animated(history,target)
+    plot_trajectories(history, controls)
